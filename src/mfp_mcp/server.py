@@ -15,7 +15,10 @@ Authentication Methods (in order of priority):
 """
 
 import hashlib
+import hmac
+import html
 import json
+import re
 import logging
 import os
 import sqlite3
@@ -34,7 +37,10 @@ from cryptography.fernet import Fernet
 import keyring
 
 import httpx
+import requests
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 # Configure logging to stderr (required for stdio transport)
@@ -46,7 +52,29 @@ logging.basicConfig(
 logger = logging.getLogger("mfp_mcp")
 
 # Initialize MCP server
-mcp = FastMCP("myfitnesspal_mcp")
+# ponytail: DNS-rebinding host check off only for non-stdio transport (the
+# tunnel hostname is random each run, so it can't be pre-allowlisted); tighten
+# this if you expose it long-term instead of a throwaway tunnel URL.
+_transport_security = (
+    TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    if os.environ.get("MFP_MCP_TRANSPORT", "stdio") != "stdio"
+    else None
+)
+DEFAULT_HTTP_PATH = "/mcp"
+# A secret in the path is how ChatGPT connectors authenticate here: their UI
+# offers only OAuth or nothing, so it cannot send a bearer token. The URL then
+# *is* the credential - unguessable, but it travels in the URL.
+HTTP_PATH = os.environ.get("MFP_MCP_PATH", DEFAULT_HTTP_PATH)
+
+mcp = FastMCP(
+    "myfitnesspal_mcp",
+    transport_security=_transport_security,
+    # 0.0.0.0 is needed in a container so the tunnel sidecar can reach this;
+    # the default stays loopback so a local run isn't exposed to the LAN.
+    host=os.environ.get("MFP_MCP_HOST", "127.0.0.1"),
+    port=int(os.environ.get("MFP_MCP_PORT", "8000")),
+    streamable_http_path=HTTP_PATH,
+)
 
 # Configuration paths
 CONFIG_DIR = Path.home() / ".mfp_mcp"
@@ -57,6 +85,146 @@ COOKIES_FILE = CONFIG_DIR / "cookies.json"
 MFP_API_BASE = "https://api.myfitnesspal.com"
 MFP_CLIENT_ID = "mfp-main-js"
 VALID_MEALS = ("Breakfast", "Lunch", "Dinner", "Snacks")
+
+# Headers presented to myfitnesspal.com. The UA is overridable because
+# `cf_clearance` is bound to the UA that earned it — set MFP_USER_AGENT to
+# your browser's navigator.userAgent if you pass that cookie through.
+BROWSER_UA = os.environ.get(
+    "MFP_USER_AGENT",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+)
+_BROWSER_HEADERS = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+}
+# api.myfitnesspal.com is a different origin than www.myfitnesspal.com, so the
+# browser would label those requests same-site and attach an Origin.
+_WWW_ORIGIN = "https://www.myfitnesspal.com"
+_API_HEADERS = {"Sec-Fetch-Site": "same-site", "Origin": _WWW_ORIGIN, "Referer": _WWW_ORIGIN + "/"}
+_WWW_HEADERS = {"Sec-Fetch-Site": "same-origin", "Referer": _WWW_ORIGIN + "/"}
+
+
+class _BrowserSession(requests.Session):
+    """A plain requests session that looks like a current browser.
+
+    python-myfitnesspal builds its session with `cloudscraper` and pins a
+    Chrome/88 User-Agent from 2021. MyFitnessPal's Cloudflare WAF now blocks
+    that fingerprint outright — `/user/auth_token` returns 403 with a
+    "MyFitnessPal | Blocked" page, no challenge to solve — while plain
+    requests with current browser headers gets through.
+
+    Headers are applied per-request because Client.__init__ overwrites
+    `session.headers` right after building the session.
+    """
+
+    def request(self, method, url, *args, **kwargs):
+        host_headers = _API_HEADERS if "//api." in url else _WWW_HEADERS
+        kwargs["headers"] = {
+            **_BROWSER_HEADERS,
+            **host_headers,
+            **(kwargs.get("headers") or {}),
+        }
+        return super().request(method, url, *args, **kwargs)
+
+
+MFP_DIARY_URL = "https://www.myfitnesspal.com/food/diary"
+
+
+def _scrape_username(session) -> Optional[str]:
+    """Read the logged-in username out of the diary page's <title>.
+
+    `/food/diary` with no username serves the logged-in user's own diary and
+    titles it "<username>'s Food Diary".
+    """
+    try:
+        result = session.get(MFP_DIARY_URL, timeout=30)
+        if not result.ok:
+            return None
+        title = re.search(r"<title>(.*?)</title>", result.text, re.S)
+        if not title:
+            return None
+        match = re.match(r"(.+?)'s Food Diary", html.unescape(title.group(1)).strip())
+        return match.group(1) if match else None
+    except Exception as e:
+        logger.debug(f"username scrape failed: {e}")
+        return None
+
+
+def _get_url_for_date_own_diary(self, date, username, friend_username=None):
+    """Replacement for Client._get_url_for_date.
+
+    MyFitnessPal now 403s `/food/diary/<username>` for your own diary, while
+    plain `/food/diary?date=...` returns it and still honours the date. A
+    friend's diary genuinely needs the path form, so that is left alone.
+    """
+    if friend_username is not None:
+        return f"{MFP_DIARY_URL}/{friend_username}?date={date.strftime('%Y-%m-%d')}"
+    return f"{MFP_DIARY_URL}?date={date.strftime('%Y-%m-%d')}"
+
+
+def _get_user_metadata_tolerant(self):
+    """Replacement for Client._get_user_metadata that survives a 500.
+
+    The stock version requests 15 `fields[]` at once; MyFitnessPal now 500s
+    that request. It logs a warning and then reads `["item"]` off the failed
+    response anyway, so every call dies with KeyError: 'item'.
+
+    All this server needs from the payload is `username` (for
+    effective_username), so fall back to ever-smaller requests.
+    """
+    from urllib import parse
+
+    base = parse.urljoin(self.BASE_API_URL, f"/v2/users/{self.user_id}")
+    attempts = (
+        ["diary_preferences", "unit_preferences", "account", "profiles"],
+        ["account"],
+        [],
+    )
+    tried = []
+    attempts = attempts + (None,)  # None = fall back to scraping the web page
+    for fields in attempts:
+        if fields is None:
+            username = _scrape_username(self.session)
+            if username:
+                logger.info("Recovered username from the diary page")
+                return {"id": self.user_id, "username": username}
+            tried.append("diary-page scrape -> no username in <title>")
+            break
+        url = base
+        if fields:
+            url += "?" + parse.urlencode([("fields[]", f) for f in fields])
+        result = self._get_request_for_url(url, send_token=True)
+        label = f"{len(fields)} fields" if fields else "no fields"
+        if not result.ok:
+            tried.append(f"{label} -> {result.status_code}: {result.text[:160]}")
+            continue
+        try:
+            return result.json()["item"]
+        except (ValueError, KeyError):
+            tried.append(f"{label} -> 200 but no 'item': {result.text[:160]}")
+
+    detail = "\n  ".join(tried)
+    raise RuntimeError(
+        "Authenticated, but MyFitnessPal returned no usable user metadata "
+        f"for user_id {self.user_id}:\n  {detail}"
+    )
+
+
+def _patch_myfitnesspal_session():
+    """Point myfitnesspal.Client at a browser-shaped session and a metadata
+    fetch that tolerates MFP's 500s.
+
+    Has to happen before Client.__init__, which does both inline.
+    """
+    import myfitnesspal.client
+
+    myfitnesspal.client.cloudscraper.create_scraper = lambda *a, **kw: _BrowserSession()
+    myfitnesspal.client.Client._get_user_metadata = _get_user_metadata_tolerant
+    myfitnesspal.client.Client._get_url_for_date = _get_url_for_date_own_diary
 
 
 # ============================================================================
@@ -639,6 +807,7 @@ def get_mfp_client():
     """
     import myfitnesspal
 
+    _patch_myfitnesspal_session()
     last_error = None
 
     # Method 1: Try environment variable credentials
@@ -1284,6 +1453,173 @@ def _mfp_api_headers(client, json_body: bool = False) -> Dict[str, str]:
     return headers
 
 
+# Report name -> key in a diary_meal's nutritional_contents. "Net Calories" is
+# listed because MFP's own report is called that, but exercise is not deducted
+# here; get_report_v2 flags that in its result.
+_REPORT_NUTRIENTS = {
+    "net calories": "energy",
+    "calories": "energy",
+    "energy": "energy",
+    "protein": "protein",
+    "carbs": "carbohydrates",
+    "carbohydrates": "carbohydrates",
+    "fat": "fat",
+    "fiber": "fiber",
+    "sugar": "sugar",
+    "sodium": "sodium",
+}
+MAX_REPORT_DAYS = 92
+
+
+def get_report_v2(
+    client, report_name: str, start: date, end: date
+) -> Dict[str, Any]:
+    """Build a nutrition report by summing each day's diary via the v2 API.
+
+    MyFitnessPal removed `/reports/results/<category>/<name>/<days>.json`
+    (404), which is what python-myfitnesspal's get_report calls. `/v2/diary`
+    has no range parameter, so days are fetched one at a time.
+    """
+    key = _REPORT_NUTRIENTS.get(report_name.strip().lower())
+    if key is None:
+        raise RuntimeError(
+            f"Unknown report {report_name!r}. Expected one of: "
+            f"{', '.join(sorted(set(_REPORT_NUTRIENTS)))}"
+        )
+    if start > end:
+        raise RuntimeError(f"start_date {start} is after end_date {end}")
+    span = (end - start).days + 1
+    if span > MAX_REPORT_DAYS:
+        raise RuntimeError(
+            f"Range too long: {span} days (max {MAX_REPORT_DAYS}); "
+            "one request per day is needed."
+        )
+
+    headers = _mfp_api_headers(client)
+    values: Dict[str, float] = {}
+    for offset in range(span):
+        day = start + timedelta(days=offset)
+        response = client.session.get(
+            f"{MFP_API_BASE}/v2/diary",
+            params={"entry_date": day.strftime("%Y-%m-%d")},
+            headers=headers,
+            timeout=30,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Report failed on {day}: HTTP {response.status_code}"
+            )
+        total = 0.0
+        for meal in response.json().get("items") or []:
+            nutrients = meal.get("nutritional_contents") or {}
+            amount = nutrients.get(key)
+            if isinstance(amount, dict):  # energy is {"unit","value"}
+                amount = amount.get("value")
+            total += float(amount or 0)
+        values[day.strftime("%Y-%m-%d")] = round(total, 2)
+
+    result: Dict[str, Any] = {"values": values}
+    if key == "energy" and report_name.strip().lower() == "net calories":
+        result["note"] = "Calories consumed; exercise is not deducted."
+    return result
+
+
+def set_measurement_v2(
+    client, measurement: str, value: float, target_date: Optional[date] = None
+) -> str:
+    """Log a body measurement through the v2 API. Returns the unit used.
+
+    `client.set_measurements()` scrapes the legacy measurement form, which no
+    longer renders the fields it looks for (IndexError). POSTing the same
+    shape `/v2/measurements` returns on GET works.
+
+    The unit is copied from the newest existing measurement of this type so a
+    weight in pounds isn't silently re-logged as kilograms; MFP rejects an
+    unknown type rather than inventing one.
+    """
+    day = target_date or date.today()
+    headers = _mfp_api_headers(client)
+
+    existing = client.session.get(
+        f"{MFP_API_BASE}/v2/measurements",
+        params={"type": measurement},
+        headers=headers,
+        timeout=30,
+    )
+    unit = "pounds"
+    if existing.status_code == 200:
+        matches = [
+            item
+            for item in existing.json().get("items", [])
+            if item.get("type", "").strip().lower() == measurement.strip().lower()
+            and item.get("unit")
+        ]
+        if matches:
+            unit = max(matches, key=lambda i: i.get("date", ""))["unit"]
+
+    response = client.session.post(
+        f"{MFP_API_BASE}/v2/measurements",
+        headers=_mfp_api_headers(client, json_body=True),
+        data=json.dumps(
+            {
+                "items": [
+                    {
+                        "type": measurement,
+                        "date": day.strftime("%Y-%m-%d"),
+                        "value": float(value),
+                        "unit": unit,
+                    }
+                ]
+            }
+        ),
+        timeout=30,
+    )
+    if response.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Failed to log {measurement}: HTTP {response.status_code} "
+            f"{response.text[:120]}"
+        )
+    return unit
+
+
+def search_foods_v2(client, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """Search the food database via the v2 API.
+
+    python-myfitnesspal's `get_food_search_results` posts to the legacy Rails
+    search page with an authenticity_token; that flow no longer returns
+    results (it yields an empty list rather than an error). `/v2/nutrition`
+    is what the current clients use and returns ids and versions directly.
+    """
+    response = client.session.get(
+        f"{MFP_API_BASE}/v2/nutrition",
+        params={"q": query, "max_items": limit},
+        headers=_mfp_api_headers(client),
+        timeout=30,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Food search failed: HTTP {response.status_code} {response.text[:120]}"
+        )
+
+    results = []
+    for wrapper in (response.json().get("items") or [])[:limit]:
+        food = wrapper.get("item") or {}
+        if not food.get("id"):
+            continue
+        serving = (food.get("serving_sizes") or [{}])[0]
+        energy = (food.get("nutritional_contents") or {}).get("energy") or {}
+        results.append(
+            {
+                "mfp_id": str(food["id"]),
+                "name": food.get("description") or "",
+                "brand": food.get("brand_name"),
+                "serving": f"{serving.get('value')} {serving.get('unit')}".strip(),
+                "calories": energy.get("value"),
+            }
+        )
+    return results
+
+
 def get_food_v2(client, mfp_id: str) -> Dict[str, Any]:
     """
     Fetch a food's full v2 record, including its version and serving sizes.
@@ -1926,23 +2262,8 @@ async def mfp_search_food(params: SearchFoodInput) -> str:
     """
     try:
         client = get_mfp_client()
-        results = client.get_food_search_results(params.query)
-
-        # Limit results
-        results = results[: params.limit]
-
-        data = {"query": params.query, "count": len(results), "results": []}
-
-        for item in results:
-            data["results"].append(
-                {
-                    "name": item.name,
-                    "brand": item.brand,
-                    "serving": item.serving,
-                    "calories": item.calories,
-                    "mfp_id": item.mfp_id,
-                }
-            )
+        results = search_foods_v2(client, params.query, params.limit)
+        data = {"query": params.query, "count": len(results), "results": results}
 
         return format_response(
             data, params.response_format, f"Food Search Results for '{params.query}'"
@@ -2144,7 +2465,7 @@ async def mfp_set_measurement(params: SetMeasurementInput) -> str:
     """
     try:
         client = get_mfp_client()
-        client.set_measurements(params.measurement, params.value)
+        unit = set_measurement_v2(client, params.measurement, params.value)
 
         return json.dumps(
             {
@@ -2152,6 +2473,7 @@ async def mfp_set_measurement(params: SetMeasurementInput) -> str:
                 "message": f"Successfully logged {params.measurement}: {params.value}",
                 "measurement": params.measurement,
                 "value": params.value,
+                "unit": unit,
                 "date": str(date.today()),
             },
             indent=2,
@@ -2632,21 +2954,17 @@ async def mfp_get_report(params: GetReportInput) -> str:
         else:
             start = end - timedelta(days=7)
 
-        report = client.get_report(
-            report_name=params.report_name,
-            report_category="Nutrition",
-            lower_bound=start,
-            upper_bound=end,
-        )
+        built = get_report_v2(client, params.report_name, start, end)
+        report = built["values"]
 
         data = {
             "report_name": params.report_name,
             "start_date": str(start),
             "end_date": str(end),
-            "values": (
-                ordered_dict_to_dict(report) if isinstance(report, OrderedDict) else report
-            ),
+            "values": report,
         }
+        if "note" in built:
+            data["note"] = built["note"]
 
         # Calculate summary stats
         if report:
@@ -3242,9 +3560,60 @@ async def mfp_delete_fast(params: DeleteFastInput) -> str:
         return f"Error deleting fast: {str(e)}"
 
 
+class _BearerGate:
+    """Reject HTTP requests without the expected bearer token.
+
+    Exposing this server over a tunnel puts diary *writes* on the public
+    internet, so the endpoint is not left open. stdio is unaffected - there
+    is no network listener in that mode.
+    """
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.expected = f"Bearer {token}"
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers") or [])
+            presented = headers.get(b"authorization", b"").decode("latin-1")
+            if not hmac.compare_digest(presented, self.expected):
+                logger.warning("Rejected unauthenticated request to %s", scope.get("path"))
+                await JSONResponse(
+                    {"error": "unauthorized"}, status_code=401
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def main():
     """Run the MCP server."""
-    mcp.run()
+    transport = os.environ.get("MFP_MCP_TRANSPORT", "stdio")
+    token = os.environ.get("MFP_MCP_AUTH_TOKEN")
+
+    if transport == "streamable-http" and token:
+        import uvicorn
+
+        logger.info("Bearer auth enabled on the HTTP endpoint")
+        uvicorn.run(
+            _BearerGate(mcp.streamable_http_app(), token),
+            host=mcp.settings.host,
+            port=mcp.settings.port,
+            log_level="info",
+        )
+        return
+
+    # Over a network there must be *some* secret, since these tools can write
+    # to the diary. Either a bearer token or an unguessable path counts;
+    # refuse rather than quietly serve an open endpoint.
+    if transport != "stdio" and not token and HTTP_PATH == DEFAULT_HTTP_PATH:
+        raise SystemExit(
+            f"Refusing to start {transport} with no protection.\n"
+            "Set MFP_MCP_AUTH_TOKEN (bearer token), or MFP_MCP_PATH to an "
+            "unguessable path such as /mcp/$(python -c \"import secrets; "
+            'print(secrets.token_urlsafe(32))") for clients that cannot send '
+            "an Authorization header."
+        )
+    mcp.run(transport=transport)  # ponytail: env-var switch, no new CLI dep
 
 
 if __name__ == "__main__":

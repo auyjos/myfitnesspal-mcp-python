@@ -1,0 +1,33 @@
+services:
+  mfp-mcp:
+    build: .
+    restart: unless-stopped
+    environment:
+      MFP_MCP_TRANSPORT: streamable-http
+      # 0.0.0.0 so the cloudflared sidecar can reach it across the compose network
+      MFP_MCP_HOST: 0.0.0.0
+      MFP_MCP_PORT: "8000"
+      # The endpoint is public through the tunnel, so it needs a secret. Use a
+      # bearer token where the client can send one, otherwise an unguessable
+      # path (ChatGPT connectors can only do OAuth or nothing). The server
+      # refuses to start over HTTP with neither.
+      MFP_MCP_AUTH_TOKEN: ${MFP_MCP_AUTH_TOKEN:-}
+      MFP_MCP_PATH: ${MFP_MCP_PATH:-/mcp}
+    volumes:
+      # Session cookies live here. Read-write because the server rewrites
+      # cookies.json whenever it refreshes a session.
+      - ${MFP_CONFIG_DIR:?set MFP_CONFIG_DIR in .env}:/home/mcp/.mfp_mcp
+    expose:
+      - "8000"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - mfp-mcp
+    # Locally-created tunnel: ingress comes from config.yml next to the
+    # credentials file, not from the dashboard. Mounted read-only because the
+    # directory also holds cert.pem.
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
+    volumes:
+      - ${CLOUDFLARED_DIR:?set CLOUDFLARED_DIR in .env}:/etc/cloudflared:ro
