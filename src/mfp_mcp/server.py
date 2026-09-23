@@ -84,7 +84,6 @@ COOKIES_FILE = CONFIG_DIR / "cookies.json"
 # endpoint (/food/diary/{user}/add) was removed by MFP and now returns 404.
 MFP_API_BASE = "https://api.myfitnesspal.com"
 MFP_CLIENT_ID = "mfp-main-js"
-VALID_MEALS = ("Breakfast", "Lunch", "Dinner", "Snacks")
 
 # Headers presented to myfitnesspal.com. The UA is overridable because
 # `cf_clearance` is bound to the UA that earned it — set MFP_USER_AGENT to
@@ -1271,7 +1270,11 @@ class AddFoodToDiaryInput(BaseModel):
     )
     meal: str = Field(
         default="Breakfast",
-        description="Meal name (e.g., 'Breakfast', 'Lunch', 'Dinner', 'Snacks')",
+        description=(
+            "One of the user's own diary meals, case-insensitive. Accounts "
+            "can rename and add meals (e.g. 'Pre', 'Snack 1', 'Snack 2'); an "
+            "unknown name is rejected with the valid list."
+        ),
     )
     date: Optional[str] = Field(
         default=None,
@@ -1430,7 +1433,8 @@ class RemoveFoodFromDiaryInput(BaseModel):
     meal: Optional[str] = Field(
         default=None,
         description=(
-            "Restrict matching to a meal: Breakfast, Lunch, Dinner, Snacks."
+            "Restrict matching to a meal (case-insensitive substring of the "
+            "diary's meal name, e.g. 'snack 1')."
         ),
     )
     max_matches: int = Field(
@@ -1958,6 +1962,36 @@ def delete_custom_food(client, food_id: str) -> int:
     return r.status_code
 
 
+_MEAL_HEADER = re.compile(r'class="meal_header"[^>]*>\s*<[^>]+>([^<]+)</')
+
+
+def get_meal_names(client) -> List[str]:
+    """The user's own diary meals, in diary order (e.g. Pre, ..., Snack 2).
+
+    Meals can be renamed and added per account - one of this user's accounts
+    has no "Snacks" meal at all - so a fixed list rejects real meals. Read
+    from the diary page rather than /v2/users diary_preferences, which 500s
+    for some older accounts.
+    """
+    html = client.session.get(MFP_DIARY_URL, timeout=30).text
+    names = [name.strip() for name in _MEAL_HEADER.findall(html)]
+    if not names:
+        raise RuntimeError("Could not read meal names from the diary page")
+    return names
+
+
+def resolve_meal(client, meal: str) -> str:
+    """Map a case-insensitive meal name to the diary's exact spelling."""
+    names = get_meal_names(client)
+    wanted = meal.strip().lower()
+    for name in names:
+        if name.lower() == wanted:
+            return name
+    raise RuntimeError(
+        f"Unknown meal {meal!r}. This diary's meals are: {', '.join(names)}"
+    )
+
+
 def add_food_to_diary(
     client, mfp_id: str, meal: str, target_date: date, quantity: float = 1.0, unit: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -1967,7 +2001,7 @@ def add_food_to_diary(
     Args:
         client: Authenticated myfitnesspal.Client instance
         mfp_id: MyFitnessPal food item ID
-        meal: Meal name (Breakfast, Lunch, Dinner, Snacks)
+        meal: One of the diary's own meals, case-insensitive (see get_meal_names)
         target_date: Date to add the food entry
         quantity: Number of servings (default 1.0)
         unit: Optional serving unit to log against (e.g. "oz")
@@ -1984,11 +2018,7 @@ def add_food_to_diary(
     food = get_food_v2(client, mfp_id)
     serving_size = select_serving_size(food, unit)
 
-    meal_name = meal.strip().capitalize()
-    if meal_name not in VALID_MEALS:
-        raise RuntimeError(
-            f"Invalid meal {meal!r}. Expected one of: {', '.join(VALID_MEALS)}"
-        )
+    meal_name = resolve_meal(client, meal)
 
     entry = {
         "type": "food_entry",
@@ -2035,6 +2065,7 @@ def add_food_to_diary(
 
     return {
         "entry_id": entry_id,
+        "meal": meal_name,
         "serving_value": serving_size["value"],
         "serving_unit": serving_size["unit"],
     }
@@ -2315,7 +2346,7 @@ async def mfp_get_diary(params: GetDiaryInput) -> str:
     """
     Get the food diary for a specific date including all meals and their nutritional information.
 
-    Returns meals (Breakfast, Lunch, Dinner, Snacks) with each food entry's name,
+    Returns the diary's own meals (names vary per account) with each food entry's name,
     quantity, and complete nutrition breakdown (calories, protein, carbs, fat, etc.).
     Also includes daily totals and goals.
 
@@ -2862,7 +2893,7 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     Args:
         params: AddFoodToDiaryInput containing:
             - mfp_id (str): MyFitnessPal food item ID (prefer mfp_get_food_history)
-            - meal (str): Meal name - 'Breakfast', 'Lunch', 'Dinner', or 'Snacks' (default: 'Breakfast')
+            - meal (str): One of the diary's own meals, case-insensitive (default: 'Breakfast')
             - date (str, optional): Date in YYYY-MM-DD format, defaults to today
             - quantity (float): Number of servings of `unit` (default: 1.0)
             - unit (str, optional): A serving unit of this food, e.g. 'g'
@@ -2873,17 +2904,11 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        
-        # Normalize meal name (capitalize first letter)
-        meal = params.meal.strip().capitalize()
-        if meal.lower() == "snack":
-            meal = "Snacks"
-        
-        # Add food to diary
+
         result = add_food_to_diary(
             client=client,
             mfp_id=params.mfp_id,
-            meal=meal,
+            meal=params.meal,
             target_date=target_date,
             quantity=params.quantity,
             unit=params.unit,
@@ -2902,13 +2927,13 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
             {
                 "success": True,
                 "message": (
-                    f"Successfully added {food_name} to {meal}: "
+                    f"Successfully added {food_name} to {result['meal']}: "
                     f"{params.quantity} x {result['serving_value']} "
                     f"{result['serving_unit']}"
                 ),
                 "entry_id": result["entry_id"],
                 "date": str(target_date),
-                "meal": meal,
+                "meal": result["meal"],
                 "food_id": params.mfp_id,
                 "food_name": food_name,
                 "quantity": params.quantity,
