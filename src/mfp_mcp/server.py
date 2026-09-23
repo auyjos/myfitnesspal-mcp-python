@@ -1263,7 +1263,10 @@ class AddFoodToDiaryInput(BaseModel):
 
     mfp_id: str = Field(
         ...,
-        description="MyFitnessPal food item ID (obtained from mfp_search_food)",
+        description=(
+            "MyFitnessPal food item ID. Prefer the food_id from "
+            "mfp_get_food_history; use mfp_search_food only for new foods."
+        ),
         min_length=1,
     )
     meal: str = Field(
@@ -1277,13 +1280,23 @@ class AddFoodToDiaryInput(BaseModel):
     )
     quantity: float = Field(
         default=1.0,
-        description="Quantity/servings (e.g., 1.5 for 1.5 servings)",
+        description=(
+            "Number of servings of `unit`, not grams unless unit is 'g'. "
+            "300 grams = unit 'g', quantity 300."
+        ),
         gt=0,
-        le=100,
+        # Gram-based logging needs quantities in the hundreds (a 400 g
+        # chicken breast is quantity=400, unit="g"); the old cap of 100
+        # pushed callers into odd units instead.
+        le=10000,
     )
     unit: Optional[str] = Field(
         default=None,
-        description="Unit/serving size description (e.g., '1 cup', '100g'). If not provided, uses default serving size from food item.",
+        description=(
+            "One of the food's own serving units, spelled exactly as MFP "
+            "lists it (usually 'g' for weight). Unknown units are rejected "
+            "with the valid list. Omit to use the food's default serving."
+        ),
     )
 
 
@@ -1366,6 +1379,24 @@ class ListOwnFoodsInput(BaseModel):
 
     search: str = Field(default="", description="Optional substring filter on the food name")
     limit: int = Field(default=25, description="Max foods to return", gt=0, le=200)
+    response_format: ResponseFormat = Field(
+        default=ResponseFormat.MARKDOWN,
+        description="Output format: 'markdown' for human-readable or 'json' for structured data",
+    )
+
+
+class GetFoodHistoryInput(BaseModel):
+    """Input model for listing foods the user has actually logged."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    days: int = Field(
+        default=14, description="How many days back to scan, ending at end_date", ge=1, le=31
+    )
+    end_date: Optional[str] = Field(
+        default=None, description="Last day to scan (YYYY-MM-DD), defaults to today"
+    )
+    search: str = Field(default="", description="Optional substring filter on the food name")
     response_format: ResponseFormat = Field(
         default=ResponseFormat.MARKDOWN,
         description="Output format: 'markdown' for human-readable or 'json' for structured data",
@@ -1688,9 +1719,17 @@ def select_serving_size(food: Dict[str, Any], unit: Optional[str] = None) -> Dic
             # means a literal count of `unit`, not a count of packs.
             chosen = next((c for c in candidates if c.get("value") == 1.0), candidates[0])
         else:
-            logger.warning(
-                f"Unit {unit!r} not found for food {food.get('id')}; "
-                f"using default serving {chosen.get('unit')!r}"
+            # A silent fallback here previously meant "100 g" of a food with
+            # no gram serving quietly became `quantity` servings of whatever
+            # serving_sizes[0] happened to be (e.g. 100 medium apples).
+            # Surfacing the available units lets the caller retry correctly
+            # instead of writing confidently wrong diary data.
+            available = ", ".join(
+                repr(str(s.get("unit"))) for s in serving_sizes
+            )
+            raise RuntimeError(
+                f"Unit {unit!r} not found for food {food.get('id')} "
+                f"({food.get('description')!r}). Available units: {available}"
             )
 
     # The diary endpoint rejects any serving_size field beyond these three.
@@ -1921,7 +1960,7 @@ def delete_custom_food(client, food_id: str) -> int:
 
 def add_food_to_diary(
     client, mfp_id: str, meal: str, target_date: date, quantity: float = 1.0, unit: Optional[str] = None
-) -> Optional[str]:
+) -> Dict[str, Any]:
     """
     Add a food item to the diary for a specific date and meal.
 
@@ -1934,10 +1973,13 @@ def add_food_to_diary(
         unit: Optional serving unit to log against (e.g. "oz")
 
     Returns:
-        The new entry's UUID, or None if MFP did not return one
+        {"entry_id": ..., "serving_value": ..., "serving_unit": ...} - the
+        serving fields report what was actually applied, which may differ
+        from `unit` when it was omitted (default serving is used).
 
     Raises:
-        RuntimeError: If the operation fails
+        RuntimeError: If the operation fails, or if `unit` matches none of
+            the food's serving sizes (see select_serving_size)
     """
     food = get_food_v2(client, mfp_id)
     serving_size = select_serving_size(food, unit)
@@ -1985,11 +2027,102 @@ def add_food_to_diary(
 
     # MFP returns the new entry's id here and nowhere else - the diary page
     # exposes only legacy numeric ids, which the v2 API does not accept.
+    entry_id = None
     try:
-        return response.json()["items"][0]["id"]
+        entry_id = response.json()["items"][0]["id"]
     except (ValueError, KeyError, IndexError):
         logger.warning("Entry created but MyFitnessPal returned no entry id")
-        return None
+
+    return {
+        "entry_id": entry_id,
+        "serving_value": serving_size["value"],
+        "serving_unit": serving_size["unit"],
+    }
+
+
+def get_diary_entry_v2(client, legacy_entry_id: str) -> Dict[str, Any]:
+    """Resolve a diary-page entry id to its full v2 food_entry.
+
+    The diary page only exposes legacy numeric ids, but `/v2/diary/<legacy id>`
+    accepts them and returns the entry with its exact food, version, serving
+    and the v2 UUID that `remove_diary_entry_v2` needs.
+    """
+    response = client.session.get(
+        f"{MFP_API_BASE}/v2/diary/{legacy_entry_id}",
+        headers=_mfp_api_headers(client),
+        timeout=30,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Could not read diary entry {legacy_entry_id}: HTTP {response.status_code}"
+        )
+    return response.json()["item"]
+
+
+def get_food_history(
+    client, end: date, days: int, search: str = ""
+) -> List[Dict[str, Any]]:
+    """Foods actually logged in the last `days` days, most frequent first.
+
+    Exists so a caller can reuse the exact food the user logs instead of
+    running a database search and picking a lookalike - search ranks by the
+    database, not by what this user eats, and a "nutritionally equivalent"
+    substitute silently replaces their real entry.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    legacy_ids = []
+    for offset in range(days):
+        for entry in list_diary_entries(client, end - timedelta(days=offset)):
+            legacy_ids.append(entry["entry_id"])
+
+    def fetch(entry_id):
+        try:
+            return get_diary_entry_v2(client, entry_id)
+        except Exception as e:
+            logger.debug(f"skipping entry {entry_id}: {e}")
+            return None
+
+    # ponytail: one request per entry; fine for a month of diary, batch it if
+    # MFP ever exposes a bulk food_entry read.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        entries = [e for e in pool.map(fetch, legacy_ids) if e]
+
+    wanted = search.strip().lower()
+    foods: Dict[str, Dict[str, Any]] = {}
+    for entry in entries:
+        food = entry.get("food") or {}
+        food_id = str(food.get("id") or "")
+        name = food.get("description") or ""
+        if not food_id or (wanted and wanted not in name.lower()):
+            continue
+        serving = entry.get("serving_size") or {}
+        rec = foods.setdefault(
+            food_id,
+            {
+                "food_id": food_id,
+                "description": name,
+                "brand_name": food.get("brand_name"),
+                "times_logged": 0,
+                "last_logged": "",
+                "meals": set(),
+                "last_quantity": None,
+                "last_unit": None,
+            },
+        )
+        rec["times_logged"] += 1
+        rec["meals"].add(entry.get("meal_name") or "")
+        if entry.get("date", "") >= rec["last_logged"]:
+            rec["last_logged"] = entry.get("date", "")
+            rec["last_quantity"] = entry.get("servings")
+            rec["last_unit"] = serving.get("unit")
+
+    history = sorted(
+        foods.values(), key=lambda r: (-r["times_logged"], r["description"].lower())
+    )
+    for rec in history:
+        rec["meals"] = sorted(m for m in rec["meals"] if m)
+    return history
 
 
 def list_diary_entries(client, target_date: date) -> List[Dict[str, str]]:
@@ -2250,6 +2383,10 @@ async def mfp_search_food(params: SearchFoodInput) -> str:
 
     Returns a list of matching foods with their name, brand, serving size,
     calories, and MFP ID (which can be used with mfp_get_food_details).
+
+    When logging food, check mfp_get_food_history first: if the user has
+    logged this food before, use that exact food_id rather than a search
+    result. Search is for foods they have never logged.
 
     Args:
         params: SearchFoodInput containing:
@@ -2712,16 +2849,23 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     """
     Add a food item to your MyFitnessPal food diary for a specific date and meal.
 
-    This tool adds a food entry to your diary. You can search for foods using
-    mfp_search_food to find the food ID (mfp_id) needed for this tool.
+    Get mfp_id from mfp_get_food_history first (the exact food the user
+    already logs); fall back to mfp_search_food only for foods they have
+    never logged.
+
+    `quantity` counts servings of `unit`, NOT grams: to log 150 grams pass
+    unit="g", quantity=150. The unit must be one of the food's own serving
+    units exactly as MFP names them (see mfp_get_food_details); an unknown
+    unit is rejected with the list of valid ones rather than guessed. The
+    response reports the serving actually logged - check it.
 
     Args:
         params: AddFoodToDiaryInput containing:
-            - mfp_id (str): MyFitnessPal food item ID (from mfp_search_food)
+            - mfp_id (str): MyFitnessPal food item ID (prefer mfp_get_food_history)
             - meal (str): Meal name - 'Breakfast', 'Lunch', 'Dinner', or 'Snacks' (default: 'Breakfast')
             - date (str, optional): Date in YYYY-MM-DD format, defaults to today
-            - quantity (float): Number of servings (default: 1.0)
-            - unit (str, optional): Unit/serving size (e.g., '1 cup', '100g')
+            - quantity (float): Number of servings of `unit` (default: 1.0)
+            - unit (str, optional): A serving unit of this food, e.g. 'g'
 
     Returns:
         str: Confirmation message with details of the added food entry
@@ -2736,7 +2880,7 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
             meal = "Snacks"
         
         # Add food to diary
-        entry_id = add_food_to_diary(
+        result = add_food_to_diary(
             client=client,
             mfp_id=params.mfp_id,
             meal=meal,
@@ -2750,17 +2894,26 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
         except Exception:
             food_name = "Food item"
 
+        # serving_value/serving_unit report what MFP actually logged, which
+        # can differ from the requested unit if it was left unspecified
+        # (the food's default serving is used) - never trust `params.unit`
+        # here for what ended up in the diary.
         return json.dumps(
             {
                 "success": True,
-                "message": f"Successfully added {food_name} to {meal}",
-                "entry_id": entry_id,
+                "message": (
+                    f"Successfully added {food_name} to {meal}: "
+                    f"{params.quantity} x {result['serving_value']} "
+                    f"{result['serving_unit']}"
+                ),
+                "entry_id": result["entry_id"],
                 "date": str(target_date),
                 "meal": meal,
                 "food_id": params.mfp_id,
                 "food_name": food_name,
                 "quantity": params.quantity,
-                "unit": params.unit,
+                "serving_value": result["serving_value"],
+                "serving_unit": result["serving_unit"],
             },
             indent=2,
         )
@@ -3151,6 +3304,50 @@ async def mfp_create_custom_food(params: CreateCustomFoodInput) -> str:
         return format_response(result, params.response_format, "Custom Food Created")
     except Exception as e:
         return f"Error creating custom food: {str(e)}"
+
+
+@mcp.tool(
+    name="mfp_get_food_history",
+    annotations={
+        "title": "Get Food History",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def mfp_get_food_history(params: GetFoodHistoryInput) -> str:
+    """
+    List the foods the user has actually logged recently, most frequent first,
+    with their exact food_id and the quantity/unit they last used.
+
+    USE THIS BEFORE mfp_search_food when logging food. If the user has logged
+    the food before, reuse that exact food_id with mfp_add_food_to_diary,
+    passing last_unit as `unit` and scaling `quantity` the same way (e.g. a
+    last entry of quantity 300 with unit "g" means 300 grams). Never swap in a
+    "nutritionally equivalent" food from search when the user's own entry
+    exists - their diary history is the source of truth.
+
+    Args:
+        params: GetFoodHistoryInput (days, end_date, search, response_format)
+
+    Returns:
+        str: Foods with food_id, description, brand, times_logged, last_logged,
+        meals, last_quantity and last_unit
+    """
+    try:
+        client = get_mfp_client()
+        end = parse_date(params.end_date)
+        history = get_food_history(client, end, params.days, params.search)
+        data = {
+            "start_date": str(end - timedelta(days=params.days - 1)),
+            "end_date": str(end),
+            "count": len(history),
+            "foods": history,
+        }
+        return format_response(data, params.response_format, "Food History")
+    except Exception as e:
+        return f"Error getting food history: {str(e)}"
 
 
 @mcp.tool(
