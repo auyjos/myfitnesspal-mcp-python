@@ -805,6 +805,7 @@ def get_mfp_client():
         RuntimeError: If all authentication methods fail
     """
     import myfitnesspal
+    from myfitnesspal.exceptions import MyfitnesspalLoginError
 
     _patch_myfitnesspal_session()
     last_error = None
@@ -850,18 +851,27 @@ def get_mfp_client():
 
     # Method 2: Try stored session cookies (without credential auth)
     stored_cookies = load_cookies()
+    stored_error = None
     if stored_cookies:
         logger.info("Attempting authentication with stored cookies")
-        try:
-            cookiejar = dict_to_cookiejar(stored_cookies)
-            client = myfitnesspal.Client(cookiejar=cookiejar)
-            # Test the connection
-            _ = client.get_date(date.today())
-            logger.info("Successfully authenticated with stored cookies")
-            return client
-        except Exception as e:
-            last_error = e
-            logger.warning(f"Stored cookie authentication failed: {e}")
+        # A valid session sometimes fails once (a WAF block or 5xx that clears
+        # seconds later), so retry before treating it as dead. A logged-out
+        # session fails the same way every time and gains nothing from it.
+        for attempt in range(2):
+            try:
+                cookiejar = dict_to_cookiejar(stored_cookies)
+                client = myfitnesspal.Client(cookiejar=cookiejar)
+                # Test the connection
+                _ = client.get_date(date.today())
+                logger.info("Successfully authenticated with stored cookies")
+                return client
+            except Exception as e:
+                last_error = stored_error = e
+                logger.warning(f"Stored cookie authentication failed: {e}")
+                if isinstance(e, MyfitnesspalLoginError):
+                    break
+                if attempt == 0:
+                    time.sleep(2)
 
     # Method 3: Auto-discover Chromium-based browsers (macOS) and pull a live
     # session from whichever one is logged into MFP. This works for Arc,
@@ -898,6 +908,24 @@ def get_mfp_client():
         return client
     except Exception as e:
         last_error = e
+        # The fallbacks after a stale stored session fail with unrelated noise
+        # (on Windows, browser_cookie3's "requires admin"), which would hide
+        # the one actionable fact: the saved session expired.
+        if isinstance(stored_error, MyfitnesspalLoginError):
+            raise RuntimeError(
+                "MyFitnessPal session expired: the cookies saved in "
+                f"{COOKIES_FILE} no longer authenticate.\n"
+                "Log in at myfitnesspal.com, then run "
+                "scripts/set-session-cookie.py to save fresh ones. No restart "
+                "is needed; the next call picks them up."
+            )
+        if stored_error is not None:
+            raise RuntimeError(
+                "MyFitnessPal refused the request with the saved session "
+                f"({stored_error}). The session itself is probably still "
+                "valid - this is usually a temporary block or server error. "
+                "Wait a minute and retry before refreshing cookies."
+            )
         raise RuntimeError(
             f"All authentication methods failed. Last error: {str(last_error)}\n\n"
             "Please try one of these solutions:\n"
@@ -1284,8 +1312,8 @@ class AddFoodToDiaryInput(BaseModel):
     quantity: float = Field(
         default=1.0,
         description=(
-            "Number of servings of `unit`, not grams unless unit is 'g'. "
-            "300 grams = unit 'g', quantity 300."
+            "Amount in `unit`, exactly as the user said it: 300 grams = "
+            "quantity 300, unit 'g'; 1.5 cups = quantity 1.5, unit 'cup'."
         ),
         gt=0,
         # Gram-based logging needs quantities in the hundreds (a 400 g
@@ -1296,9 +1324,11 @@ class AddFoodToDiaryInput(BaseModel):
     unit: Optional[str] = Field(
         default=None,
         description=(
-            "One of the food's own serving units, spelled exactly as MFP "
-            "lists it (usually 'g' for weight). Unknown units are rejected "
-            "with the valid list. Omit to use the food's default serving."
+            "The unit the user gave, in any common spelling: g/grams, kg, "
+            "oz/ounces, lb, ml, l, cup, tbsp, tsp, fl oz, or one of the food's "
+            "own servings (e.g. 'medium'). No conversion needed - the server "
+            "converts it and logs in the unit the user normally uses for "
+            "this food. Omit to mean the food's default serving."
         ),
     )
 
@@ -1689,59 +1719,195 @@ def get_food_v2(client, mfp_id: str) -> Dict[str, Any]:
     return items[0]
 
 
-def select_serving_size(food: Dict[str, Any], unit: Optional[str] = None) -> Dict[str, Any]:
+# Fixed conversion factors: weight to grams, volume to millilitres. Weight and
+# volume only cross via a food's own serving data (its density), never here.
+_WEIGHT_G = {"mg": 0.001, "g": 1.0, "kg": 1000.0, "oz": 28.349523125, "lb": 453.59237}
+_VOLUME_ML = {
+    "ml": 1.0, "l": 1000.0, "tsp": 4.92892159375, "tbsp": 14.78676478125,
+    "fl oz": 29.5735295625, "cup": 236.5882365,
+}
+_UNIT_ALIASES = {
+    "mg": ("mg", "milligram", "milligrams"),
+    "g": ("g", "gram", "grams", "gram(s)", "gr", "gm", "gms", "gramo", "gramos"),
+    "kg": ("kg", "kilogram", "kilograms", "kilo", "kilos"),
+    "oz": ("oz", "oz(s)", "ounce", "ounces", "onza", "onzas"),
+    "lb": ("lb", "lb(s)", "lbs", "pound", "pounds", "libra", "libras"),
+    "ml": ("ml", "ml(s)", "milliliter", "milliliters", "millilitre", "millilitres", "mililitros"),
+    "l": ("l", "liter", "liters", "litre", "litres", "litro", "litros"),
+    "tsp": ("tsp", "teaspoon", "teaspoons", "cucharadita", "cucharaditas"),
+    "tbsp": ("tbsp", "tbsp(s)", "tablespoon", "tablespoons", "cucharada", "cucharadas"),
+    "fl oz": ("fl oz", "fl. oz", "fl oz(s)", "fluid ounce", "fluid ounces"),
+    "cup": ("cup", "cups", "cup(s)", "taza", "tazas"),
+}
+_ALIAS_TO_UNIT = {alias: unit for unit, aliases in _UNIT_ALIASES.items() for alias in aliases}
+
+
+def _canonical_unit(unit: str) -> str:
+    """Normalise a unit name: "Grams" -> "g", "cup, popped" -> "cup".
+
+    Only the head of a serving label counts ("cup (30 g)" -> "cup"), so a
+    requested "g" never matches the "(182g)" inside "medium (182g)".
     """
-    Choose which of a food's serving sizes to log against.
+    head = re.split(r"[,(]", unit.strip().lower(), maxsplit=1)[0].strip()
+    return _ALIAS_TO_UNIT.get(head, head)
 
-    Args:
-        food: Food object from get_food_v2
-        unit: Optional unit to match (e.g. "oz", "medium breast"). Matching is
-            case-insensitive and accepts a substring. Falls back to the food's
-            default (first) serving size when omitted or unmatched.
 
-    Returns:
-        The serving size dict, trimmed to the fields the diary API permits
+def _per_unit(serving: Dict[str, Any]) -> float:
+    """Nutrition (as a multiple of the food's base) in ONE of this unit."""
+    return serving["nutrition_multiplier"] / (serving.get("value") or 1.0)
+
+
+def _find_serving(serving_sizes: List[Dict[str, Any]], unit: str) -> Optional[Dict[str, Any]]:
+    """The food's serving for `unit`, by exact label, then canonical unit."""
+    wanted_raw = unit.strip().lower()
+    wanted = _canonical_unit(unit)
+    candidates = (
+        [s for s in serving_sizes if str(s.get("unit", "")).strip().lower() == wanted_raw]
+        or [s for s in serving_sizes if _canonical_unit(str(s.get("unit", ""))) == wanted]
+    )
+    if not candidates:
+        return None
+    # Some foods list a unit twice (a "100 g" pack beside a per-gram entry);
+    # prefer value 1 so the logged quantity reads as a plain count of `unit`.
+    return next((c for c in candidates if c.get("value") == 1.0), candidates[0])
+
+
+def _resolve_unit(
+    serving_sizes: List[Dict[str, Any]], unit: str
+) -> Tuple[Optional[Dict[str, Any]], float]:
+    """(serving, factor) so that `quantity * factor` servings of it = the request.
+
+    Falls back to fixed weight/volume conversion when the food lacks the
+    exact unit but has another of the same kind - e.g. "oz" on a food that
+    only lists grams.
+    """
+    direct = _find_serving(serving_sizes, unit)
+    if direct:
+        return direct, 1.0
+    wanted = _canonical_unit(unit)
+    for table in (_WEIGHT_G, _VOLUME_ML):
+        if wanted not in table:
+            continue
+        for serving in serving_sizes:
+            have = _canonical_unit(str(serving.get("unit", "")))
+            if have in table:
+                return serving, table[wanted] / table[have]
+    return None, 0.0
+
+
+def plan_serving(
+    food: Dict[str, Any],
+    quantity: float,
+    unit: Optional[str] = None,
+    pattern_unit: Optional[str] = None,
+) -> Tuple[Dict[str, Any], float]:
+    """Turn a request in any unit into (serving_size, servings) to log.
+
+    `quantity`/`unit` is what the caller asked for, in any unit the food or
+    a fixed weight/volume conversion supports; omitting `unit` means the
+    food's default serving. `pattern_unit` is the unit the user already logs
+    this food in: when the food supports it, the amount is converted into it
+    so the diary stays consistent. Nutrition is identical either way.
 
     Raises:
-        RuntimeError: If the food declares no serving sizes
+        RuntimeError: No serving sizes, or a `unit` this food can't express.
+            A silent fallback here once turned "100 g of apple" into 100
+            apples, so unknown units fail loudly with the valid list.
     """
     serving_sizes = food.get("serving_sizes") or []
     if not serving_sizes:
         raise RuntimeError(f"Food {food.get('id')} has no serving sizes")
 
-    chosen = serving_sizes[0]
+    # `nutrition` is in multiples of the food's base nutrition. Converting
+    # through it keeps the two meanings of "quantity" straight: an amount of
+    # a unit when one is named, a count of servings when it is not.
     if unit:
-        wanted = unit.strip().lower()
-        exact = [s for s in serving_sizes if str(s.get("unit", "")).lower() == wanted]
-        substring = [
-            s for s in serving_sizes if wanted in str(s.get("unit", "")).lower()
-        ]
-        candidates = exact or substring
-        if candidates:
-            # Some foods list the same unit twice (e.g. a "100 g" pack
-            # alongside a per-gram entry) - prefer value=1.0 so quantity
-            # means a literal count of `unit`, not a count of packs.
-            chosen = next((c for c in candidates if c.get("value") == 1.0), candidates[0])
-        else:
-            # A silent fallback here previously meant "100 g" of a food with
-            # no gram serving quietly became `quantity` servings of whatever
-            # serving_sizes[0] happened to be (e.g. 100 medium apples).
-            # Surfacing the available units lets the caller retry correctly
-            # instead of writing confidently wrong diary data.
-            available = ", ".join(
-                repr(str(s.get("unit"))) for s in serving_sizes
-            )
+        requested, factor = _resolve_unit(serving_sizes, unit)
+        if requested is None:
+            available = ", ".join(repr(str(s.get("unit"))) for s in serving_sizes)
             raise RuntimeError(
                 f"Unit {unit!r} not found for food {food.get('id')} "
                 f"({food.get('description')!r}). Available units: {available}"
             )
+        nutrition = quantity * factor * _per_unit(requested)
+    else:
+        requested = serving_sizes[0]
+        nutrition = quantity * requested["nutrition_multiplier"]
+
+    target = (pattern_unit and _find_serving(serving_sizes, pattern_unit)) or requested
+    # MFP's `servings` counts servings of `target`, each `target.value` units
+    # (1.81 servings of "0.5 cup" displays as 0.9 cup) - not an amount.
+    servings = round(nutrition / target["nutrition_multiplier"], 4)
 
     # The diary endpoint rejects any serving_size field beyond these three.
-    return {
-        "value": chosen["value"],
-        "unit": chosen["unit"],
-        "nutrition_multiplier": chosen["nutrition_multiplier"],
-    }
+    return (
+        {
+            "value": target["value"],
+            "unit": target["unit"],
+            "nutrition_multiplier": target["nutrition_multiplier"],
+        },
+        servings,
+    )
+
+
+# Diary pages for past days rarely change, so a logging session scanning
+# history for each food re-reads them from memory instead of from MFP.
+_CACHE_TTL = 3600
+PATTERN_LOOKBACK_DAYS = 30
+_diary_page_cache: Dict[str, Tuple[float, List[Dict[str, str]]]] = {}
+_unit_pattern_cache: Dict[str, Tuple[float, Optional[str]]] = {}
+
+
+def _cached_diary_entries(client, day: date) -> List[Dict[str, str]]:
+    key = day.isoformat()
+    hit = _diary_page_cache.get(key)
+    if hit and time.time() - hit[0] < _CACHE_TTL:
+        return hit[1]
+    entries = list_diary_entries(client, day)
+    if day < date.today():  # today is still being edited
+        _diary_page_cache[key] = (time.time(), entries)
+    return entries
+
+
+def established_unit(client, food: Dict[str, Any]) -> Optional[str]:
+    """The unit the user last logged this exact food in, or None if never.
+
+    Candidates are picked by name off the diary pages, then confirmed by
+    food id - two foods can share a name.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    food_id = str(food.get("id"))
+    hit = _unit_pattern_cache.get(food_id)
+    if hit and time.time() - hit[0] < _CACHE_TTL:
+        return hit[1]
+
+    description = (food.get("description") or "").strip().lower()
+    brand = (food.get("brand_name") or "").strip().lower()
+    prefixes = [description + ", "] + ([f"{brand} - {description}, "] if brand else [])
+
+    today = date.today()
+    days = [today - timedelta(days=offset) for offset in range(PATTERN_LOOKBACK_DAYS)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pages = list(pool.map(lambda day: _cached_diary_entries(client, day), days))
+
+    unit = None
+    for entries in pages:  # newest day first
+        for entry in entries:
+            if not any(entry["name"].lower().startswith(p) for p in prefixes):
+                continue
+            try:
+                resolved = get_diary_entry_v2(client, entry["entry_id"])
+            except Exception:
+                continue
+            if str((resolved.get("food") or {}).get("id")) == food_id:
+                unit = (resolved.get("serving_size") or {}).get("unit")
+                break
+        if unit:
+            break
+
+    _unit_pattern_cache[food_id] = (time.time(), unit)
+    return unit
 
 
 
@@ -1993,7 +2159,13 @@ def resolve_meal(client, meal: str) -> str:
 
 
 def add_food_to_diary(
-    client, mfp_id: str, meal: str, target_date: date, quantity: float = 1.0, unit: Optional[str] = None
+    client,
+    mfp_id: str,
+    meal: str,
+    target_date: date,
+    quantity: float = 1.0,
+    unit: Optional[str] = None,
+    log_unit: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Add a food item to the diary for a specific date and meal.
@@ -2003,20 +2175,24 @@ def add_food_to_diary(
         mfp_id: MyFitnessPal food item ID
         meal: One of the diary's own meals, case-insensitive (see get_meal_names)
         target_date: Date to add the food entry
-        quantity: Number of servings (default 1.0)
-        unit: Optional serving unit to log against (e.g. "oz")
+        quantity: Amount in `unit` (default 1.0)
+        unit: Any unit the food or a weight/volume conversion supports
+            ("g", "grams", "oz", "cup"...); omitted = the food's default serving
+        log_unit: Unit to record the entry in. Defaults to the unit the user
+            last logged this food in, so the diary follows their habit.
 
     Returns:
-        {"entry_id": ..., "serving_value": ..., "serving_unit": ...} - the
-        serving fields report what was actually applied, which may differ
-        from `unit` when it was omitted (default serving is used).
+        {"entry_id", "meal", "quantity", "serving_unit", "converted"} - the
+        amount as the diary displays it, which differs from the request when
+        it was converted to the user's usual unit.
 
     Raises:
-        RuntimeError: If the operation fails, or if `unit` matches none of
-            the food's serving sizes (see select_serving_size)
+        RuntimeError: If the operation fails, or if `unit` is one this food
+            cannot express (see plan_serving)
     """
     food = get_food_v2(client, mfp_id)
-    serving_size = select_serving_size(food, unit)
+    target_unit = log_unit or established_unit(client, food)
+    serving_size, servings = plan_serving(food, quantity, unit, target_unit)
 
     meal_name = resolve_meal(client, meal)
 
@@ -2024,7 +2200,7 @@ def add_food_to_diary(
         "type": "food_entry",
         "date": target_date.strftime("%Y-%m-%d"),
         "meal_name": meal_name,
-        "servings": float(quantity),
+        "servings": float(servings),
         "food": {"id": str(food["id"]), "version": str(food["version"])},
         "serving_size": serving_size,
     }
@@ -2052,7 +2228,7 @@ def add_food_to_diary(
 
     logger.info(
         f"Added food {mfp_id} ({serving_size['value']} {serving_size['unit']} "
-        f"x{quantity}) to {meal_name} for {target_date}"
+        f"x{servings}) to {meal_name} for {target_date}"
     )
 
     # MFP returns the new entry's id here and nowhere else - the diary page
@@ -2063,11 +2239,14 @@ def add_food_to_diary(
     except (ValueError, KeyError, IndexError):
         logger.warning("Entry created but MyFitnessPal returned no entry id")
 
+    requested_unit = unit or food["serving_sizes"][0]["unit"]
     return {
         "entry_id": entry_id,
         "meal": meal_name,
-        "serving_value": serving_size["value"],
+        # What the diary displays: servings x the serving's own size.
+        "quantity": round(servings * serving_size["value"], 2),
         "serving_unit": serving_size["unit"],
+        "converted": _canonical_unit(serving_size["unit"]) != _canonical_unit(requested_unit),
     }
 
 
@@ -2884,19 +3063,21 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     already logs); fall back to mfp_search_food only for foods they have
     never logged.
 
-    `quantity` counts servings of `unit`, NOT grams: to log 150 grams pass
-    unit="g", quantity=150. The unit must be one of the food's own serving
-    units exactly as MFP names them (see mfp_get_food_details); an unknown
-    unit is rejected with the list of valid ones rather than guessed. The
-    response reports the serving actually logged - check it.
+    Pass the amount the way the user said it - "150 grams", "1.5 cups",
+    "6 oz", "1 medium" - as quantity + unit. Do not convert it yourself: the
+    server converts to the unit the user already logs this food in (e.g. 1 cup
+    of cottage cheese becomes grams if that's their habit), so the diary stays
+    consistent. Nutrition is identical either way. A unit the food can't
+    express is rejected with the valid list rather than guessed. The response
+    reports the requested and the logged amount.
 
     Args:
         params: AddFoodToDiaryInput containing:
             - mfp_id (str): MyFitnessPal food item ID (prefer mfp_get_food_history)
             - meal (str): One of the diary's own meals, case-insensitive (default: 'Breakfast')
             - date (str, optional): Date in YYYY-MM-DD format, defaults to today
-            - quantity (float): Number of servings of `unit` (default: 1.0)
-            - unit (str, optional): A serving unit of this food, e.g. 'g'
+            - quantity (float): Amount in `unit` (default: 1.0)
+            - unit (str, optional): Any unit - g, grams, oz, cup, tbsp, ml, or a food serving
 
     Returns:
         str: Confirmation message with details of the added food entry
@@ -2923,22 +3104,25 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
         # can differ from the requested unit if it was left unspecified
         # (the food's default serving is used) - never trust `params.unit`
         # here for what ended up in the diary.
+        logged = f"{result['quantity']} {result['serving_unit']}"
+        requested = f"{params.quantity} {params.unit or 'default serving'}"
+        message = f"Successfully added {food_name} to {result['meal']}: {logged}"
+        if result["converted"]:
+            message += f" (requested {requested}; logged in the user's usual unit)"
+
         return json.dumps(
             {
                 "success": True,
-                "message": (
-                    f"Successfully added {food_name} to {result['meal']}: "
-                    f"{params.quantity} x {result['serving_value']} "
-                    f"{result['serving_unit']}"
-                ),
+                "message": message,
                 "entry_id": result["entry_id"],
                 "date": str(target_date),
                 "meal": result["meal"],
                 "food_id": params.mfp_id,
                 "food_name": food_name,
-                "quantity": params.quantity,
-                "serving_value": result["serving_value"],
-                "serving_unit": result["serving_unit"],
+                "requested_quantity": params.quantity,
+                "requested_unit": params.unit,
+                "logged_quantity": result["quantity"],
+                "logged_unit": result["serving_unit"],
             },
             indent=2,
         )
@@ -3347,11 +3531,12 @@ async def mfp_get_food_history(params: GetFoodHistoryInput) -> str:
     with their exact food_id and the quantity/unit they last used.
 
     USE THIS BEFORE mfp_search_food when logging food. If the user has logged
-    the food before, reuse that exact food_id with mfp_add_food_to_diary,
-    passing last_unit as `unit` and scaling `quantity` the same way (e.g. a
-    last entry of quantity 300 with unit "g" means 300 grams). Never swap in a
-    "nutritionally equivalent" food from search when the user's own entry
-    exists - their diary history is the source of truth.
+    the food before, reuse that exact food_id with mfp_add_food_to_diary and
+    pass the amount in whatever unit the user said - the server converts it to
+    the unit they normally log that food in. last_quantity/last_unit show
+    their usual amount. Never swap in a "nutritionally equivalent" food from
+    search when the user's own entry exists - their diary history is the
+    source of truth.
 
     Args:
         params: GetFoodHistoryInput (days, end_date, search, response_format)

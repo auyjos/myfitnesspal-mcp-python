@@ -1,8 +1,8 @@
 """
 Tests for the pure logic behind diary writes.
 
-Serving-size selection needs no network access or MyFitnessPal credentials,
-so these run anywhere.
+Serving planning needs no network access or MyFitnessPal credentials, so
+these run anywhere.
 """
 
 import pytest
@@ -46,49 +46,187 @@ def food():
     }
 
 
-class TestSelectServingSize:
+@pytest.fixture
+def cottage_cheese():
+    """Weight and volume servings of one food - its data gives the density."""
+    return {
+        "id": "102973463954597",
+        "description": "Cottage Cheese, Fat Free",
+        "serving_sizes": [
+            {"value": 1.0, "unit": "cup", "nutrition_multiplier": 2.26},
+            {"value": 100.0, "unit": "g", "nutrition_multiplier": 1.0},
+            {"value": 1.0, "unit": "g", "nutrition_multiplier": 0.01},
+        ],
+    }
+
+
+@pytest.fixture
+def apple():
+    return {
+        "id": "31627767967333",
+        "description": "Apple",
+        "serving_sizes": [
+            {"value": 1.0, "unit": 'medium (3" dia) (182g)', "nutrition_multiplier": 1.82},
+            {"value": 1.0, "unit": "gram(s)", "nutrition_multiplier": 0.01},
+        ],
+    }
+
+
+class TestPlanServingMatching:
     def test_defaults_to_first_serving_when_no_unit_given(self, food):
-        assert server.select_serving_size(food)["unit"] == "oz"
+        serving, servings = server.plan_serving(food, 2)
+        assert serving["unit"] == "oz"
+        assert servings == 2
 
     def test_matches_unit_exactly(self, food):
-        assert server.select_serving_size(food, "medium breast")["unit"] == "medium breast"
+        assert server.plan_serving(food, 1, "medium breast")[0]["unit"] == "medium breast"
 
     def test_matching_is_case_insensitive(self, food):
-        assert server.select_serving_size(food, "MEDIUM BREAST")["unit"] == "medium breast"
+        assert server.plan_serving(food, 1, "MEDIUM BREAST")[0]["unit"] == "medium breast"
 
     def test_matching_ignores_surrounding_whitespace(self, food):
-        assert server.select_serving_size(food, "  oz  ")["unit"] == "oz"
+        assert server.plan_serving(food, 1, "  oz  ")[0]["unit"] == "oz"
 
-    def test_matches_on_substring(self, food):
+    def test_matches_on_the_head_of_a_serving_label(self, food):
         # "cup" should find "cup, cooked, diced"
-        assert server.select_serving_size(food, "cup")["unit"] == "cup, cooked, diced"
+        assert server.plan_serving(food, 1, "cup")[0]["unit"] == "cup, cooked, diced"
 
-    def test_falls_back_to_default_when_unit_unknown(self, food):
-        # An unmatched unit must not raise - logging the food matters more than
-        # the exact serving, and the caller is warned in the logs.
-        assert server.select_serving_size(food, "furlong")["unit"] == "oz"
+    def test_unit_spellings_are_aliases(self, apple):
+        for spelling in ("g", "grams", "gram", "gm", "GRAMOS"):
+            serving, servings = server.plan_serving(apple, 100, spelling)
+            assert serving["unit"] == "gram(s)", spelling
+            assert servings == 100
+
+    def test_a_gram_request_does_not_match_grams_inside_another_label(self):
+        # "g" must not hit the "(182g)" in "medium (182g)" - that is how
+        # "100 g of apple" once became 100 apples.
+        food = {
+            "id": "1",
+            "serving_sizes": [
+                {"value": 1.0, "unit": "medium (182g)", "nutrition_multiplier": 1.82},
+            ],
+        }
+        with pytest.raises(RuntimeError, match="Available units"):
+            server.plan_serving(food, 100, "g")
+
+    def test_unknown_unit_raises_with_the_valid_units(self, food):
+        # A silent fallback to the default serving logged confidently wrong
+        # food (100 g of apple -> 100 apples); refusing lets the caller fix it.
+        with pytest.raises(RuntimeError, match="Available units: 'oz'"):
+            server.plan_serving(food, 1, "furlong")
 
     def test_returns_only_fields_the_diary_api_permits(self, food):
         # MFP rejects the whole request if id/gram_weight/index are included.
-        assert set(server.select_serving_size(food)) == {
+        assert set(server.plan_serving(food, 1)[0]) == {
             "value",
             "unit",
             "nutrition_multiplier",
         }
 
     def test_carries_through_the_nutrition_multiplier(self, food):
-        assert server.select_serving_size(food, "medium breast")["nutrition_multiplier"] == 1.2
+        assert server.plan_serving(food, 1, "medium breast")[0]["nutrition_multiplier"] == 1.2
 
     def test_raises_when_food_has_no_serving_sizes(self):
         with pytest.raises(RuntimeError, match="no serving sizes"):
-            server.select_serving_size({"id": "123", "serving_sizes": []})
+            server.plan_serving({"id": "123", "serving_sizes": []}, 1)
 
     def test_raises_when_serving_sizes_key_is_absent(self):
         with pytest.raises(RuntimeError, match="no serving sizes"):
-            server.select_serving_size({"id": "123"})
+            server.plan_serving({"id": "123"}, 1)
 
 
-class TestSelectServingSizeGramAmbiguity:
+class TestPlanServingConversion:
+    def test_converts_to_the_users_usual_unit(self, cottage_cheese):
+        # 0.9 cup of a food whose cup is 2.26x base and gram is 0.01x base
+        serving, servings = server.plan_serving(cottage_cheese, 0.9, "cup", "g")
+        assert serving["unit"] == "g"
+        assert servings == pytest.approx(203.4)
+
+    def test_conversion_preserves_nutrition(self, cottage_cheese):
+        serving, servings = server.plan_serving(cottage_cheese, 0.9, "cup", "g")
+        assert servings * serving["nutrition_multiplier"] / serving["value"] == pytest.approx(
+            0.9 * 2.26
+        )
+
+    def test_default_serving_is_converted_to_the_usual_unit(self, apple):
+        # "one apple" with no unit, for a user who logs apples in grams
+        serving, servings = server.plan_serving(apple, 1, None, "gram(s)")
+        assert serving["unit"] == "gram(s)"
+        assert servings == pytest.approx(182)
+
+    def test_fixed_weight_conversion_when_food_lacks_the_unit(self, apple):
+        serving, servings = server.plan_serving(apple, 2, "oz")
+        assert serving["unit"] == "gram(s)"
+        assert servings == pytest.approx(56.7, abs=0.01)
+
+    def test_pounds_to_grams(self, cottage_cheese):
+        serving, servings = server.plan_serving(cottage_cheese, 1, "lb", "g")
+        assert servings == pytest.approx(453.59, abs=0.01)
+
+    def test_weight_never_crosses_to_volume_by_a_fixed_factor(self):
+        # Without the food's own density there is no honest g -> ml.
+        drink = {
+            "id": "2",
+            "serving_sizes": [{"value": 1.0, "unit": "ml", "nutrition_multiplier": 0.01}],
+        }
+        with pytest.raises(RuntimeError, match="Available units"):
+            server.plan_serving(drink, 100, "g")
+
+    def test_pattern_unit_the_food_lacks_is_ignored(self, food):
+        serving, servings = server.plan_serving(food, 1, "medium breast", "g")
+        assert serving["unit"] == "medium breast"
+        assert servings == 1
+
+    def test_no_pattern_logs_in_the_requested_unit(self, cottage_cheese):
+        serving, servings = server.plan_serving(cottage_cheese, 0.5, "cup")
+        assert serving["unit"] == "cup"
+        assert servings == 0.5
+
+
+class TestPlanServingMultiUnitServings:
+    """MFP's `servings` counts servings of the chosen serving, each `value`
+    units - not an amount. These are the real Scotsburn cottage cheese
+    servings, where every serving has value != 1 or a duplicate label."""
+
+    @pytest.fixture
+    def scotsburn(self):
+        return {
+            "id": "102973463954597",
+            "serving_sizes": [
+                {"value": 0.5, "unit": "cup", "nutrition_multiplier": 1.0},
+                {"value": 1.0, "unit": "cup", "nutrition_multiplier": 2.0},
+                {"value": 125.0, "unit": "g", "nutrition_multiplier": 1.0},
+                {"value": 1.0, "unit": "g", "nutrition_multiplier": 0.008},
+            ],
+        }
+
+    def test_cups_to_grams_preserves_nutrition(self, scotsburn):
+        # 0.9 cup is 1.8x base (100 cal base -> 180 cal); in grams that is 225 g
+        serving, servings = server.plan_serving(scotsburn, 0.9, "cup", "g")
+        assert serving["unit"] == "g"
+        assert servings * serving["nutrition_multiplier"] == pytest.approx(1.8)
+        assert servings * serving["value"] == pytest.approx(225)
+
+    def test_target_serving_with_value_other_than_one(self):
+        # Only a "125 g" serving exists: 250 g must be 2 servings of it, not 250.
+        food = {
+            "id": "3",
+            "serving_sizes": [
+                {"value": 1.0, "unit": "cup", "nutrition_multiplier": 2.0},
+                {"value": 125.0, "unit": "g", "nutrition_multiplier": 1.0},
+            ],
+        }
+        serving, servings = server.plan_serving(food, 1, "cup", "g")
+        assert serving["value"] == 125.0
+        assert servings == pytest.approx(2)
+
+    def test_omitted_unit_counts_servings_of_a_multi_unit_default(self, food):
+        # The default serving is "4 oz"; quantity 2 means two of those = 8 oz.
+        serving, servings = server.plan_serving(food, 2)
+        assert servings * serving["nutrition_multiplier"] == pytest.approx(2 * 1.13)
+
+
+class TestPlanServingGramAmbiguity:
     """Regression test: a food listing both a "100 g" pack (value=100) and a
     per-gram entry (value=1) under the same unit must pick the value=1 one,
     or unit="g", quantity=10 silently logs 1000g instead of 10g."""
@@ -122,6 +260,7 @@ class TestSelectServingSizeGramAmbiguity:
     def test_prefers_the_per_unit_gram_entry_over_the_bundled_pack(
         self, food_with_ambiguous_gram_units
     ):
-        chosen = server.select_serving_size(food_with_ambiguous_gram_units, "g")
-        assert chosen["value"] == 1.0
-        assert chosen["nutrition_multiplier"] == 0.01
+        serving, servings = server.plan_serving(food_with_ambiguous_gram_units, 10, "g")
+        assert serving["value"] == 1.0
+        assert serving["nutrition_multiplier"] == 0.01
+        assert servings == 10
