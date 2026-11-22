@@ -2374,59 +2374,21 @@ def list_diary_entries(client, target_date: date) -> List[Dict[str, str]]:
 
 def remove_diary_entry_v2(client, entry_id: str) -> None:
     """
-    Delete a food diary entry by the UUID the v2 diary API assigned it
-    (what `add_food_to_diary` returns - a different id space than the
-    legacy numeric `food_entry_id` used by `remove_food_entry`).
+    Delete a food diary entry via the v2 API.
+
+    Takes either the v2 UUID (what `add_food_to_diary` returns) or the
+    legacy numeric id from the diary page (`list_diary_entries`); the latter
+    is resolved to its UUID first. The diary page's own `/food/remove/<id>`
+    link is not usable: it 302s to /account/login for this session.
     """
+    if entry_id.isdigit():
+        entry_id = get_diary_entry_v2(client, entry_id)["id"]
     response = client.session.delete(
         f"{MFP_API_BASE}/v2/diary/{entry_id}",
         headers=_mfp_api_headers(client),
         timeout=30,
     )
     if response.status_code in (200, 204):
-        logger.info(f"Removed diary entry {entry_id}")
-        return
-    raise RuntimeError(
-        f"Remove failed for entry {entry_id}: HTTP {response.status_code}"
-    )
-
-
-def remove_food_entry(client, entry_id: str) -> None:
-    """
-    Delete a food diary entry by its legacy numeric food_entry_id, as
-    returned by `list_diary_entries` (see `remove_diary_entry_v2` for the
-    v2 UUID case).
-
-    Uses the legacy /food/remove/{id} endpoint with X-CSRF-Token from
-    the diary page meta tag.
-    """
-    import re
-
-    # Need a fresh CSRF token from the diary page
-    diary_resp = client.session.get(
-        f"{client.BASE_URL_SECURE}food/diary"
-    )
-    csrf_match = re.search(
-        r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']',
-        diary_resp.text,
-    )
-    if not csrf_match:
-        raise RuntimeError("Could not extract csrf-token from diary page")
-    csrf = csrf_match.group(1)
-
-    response = client.session.request(
-        "DELETE",
-        f"{client.BASE_URL_SECURE}food/remove/{entry_id}",
-        headers={
-            "Referer": f"{client.BASE_URL_SECURE}food/diary",
-            "X-CSRF-Token": csrf,
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-        },
-        allow_redirects=False,
-    )
-    # Success = 302 redirect to diary, or 200 with empty body
-    if response.status_code in (200, 204, 302, 303):
         logger.info(f"Removed diary entry {entry_id}")
         return
     raise RuntimeError(
@@ -3148,8 +3110,8 @@ async def mfp_remove_food_from_diary(params: RemoveFoodFromDiaryInput) -> str:
     Two modes:
 
     1. By entry_id (precise): delete exactly the entry whose id matches -
-       this is the UUID `mfp_add_food_to_diary` returned when you logged it.
-       Use this when you already know the ID.
+       the UUID `mfp_add_food_to_diary` returned, or a numeric diary-page
+       food_entry_id. Use this when you already know the ID.
 
     2. By name_contains (fuzzy): list the day's entries, find ones whose
        name contains the given substring (case-insensitive), optionally
@@ -3157,8 +3119,8 @@ async def mfp_remove_food_from_diary(params: RemoveFoodFromDiaryInput) -> str:
 
     Args:
         params: RemoveFoodFromDiaryInput with one of:
-            - entry_id: the entry's UUID, as returned by
-              mfp_add_food_to_diary (NOT a food_entry_id from the diary page)
+            - entry_id: the entry's UUID (from mfp_add_food_to_diary) or
+              its numeric food_entry_id
             - name_contains: substring match against entry names
             - meal: restrict matching to one meal
             - max_matches: safety cap for fuzzy matches (default 1)
@@ -3212,7 +3174,7 @@ async def mfp_remove_food_from_diary(params: RemoveFoodFromDiaryInput) -> str:
         to_remove = matches[: params.max_matches]
         removed = []
         for e in to_remove:
-            remove_food_entry(client, e["entry_id"])
+            remove_diary_entry_v2(client, e["entry_id"])
             removed.append({
                 "entry_id": e["entry_id"],
                 "name": e["name"],
