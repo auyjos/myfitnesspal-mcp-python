@@ -1757,6 +1757,33 @@ def _per_unit(serving: Dict[str, Any]) -> float:
     return serving["nutrition_multiplier"] / (serving.get("value") or 1.0)
 
 
+def _drop_mislabeled(serving_sizes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop weight/volume servings whose nutrition contradicts their label.
+
+    MFP data has servings like a "100 g" Apple entry carrying a whole 182 g
+    apple's nutrition; matching its label logs 182 g for a 100 g request.
+    Each weight (volume) serving implies a per-gram (per-ml) nutrition; when
+    a strict majority agree within 2%, the ones that don't are dropped.
+    `gram_weight` is not used - it is itself wrong on some foods.
+    """
+    keep = serving_sizes
+    for table in (_WEIGHT_G, _VOLUME_ML):
+        rates = []
+        for s in keep:
+            unit = _canonical_unit(str(s.get("unit", "")))
+            if unit in table and s.get("nutrition_multiplier"):
+                rates.append((s, _per_unit(s) / table[unit]))
+        close = lambda a, b: abs(a - b) <= 0.02 * max(a, b)
+        ref = next(
+            (r for _, r in rates if 2 * sum(close(r, o) for _, o in rates) > len(rates)),
+            None,
+        )
+        if ref is not None:
+            bad = [id(s) for s, r in rates if not close(r, ref)]
+            keep = [s for s in keep if id(s) not in bad]
+    return keep
+
+
 def _find_serving(serving_sizes: List[Dict[str, Any]], unit: str) -> Optional[Dict[str, Any]]:
     """The food's serving for `unit`, by exact label, then canonical unit."""
     wanted_raw = unit.strip().lower()
@@ -1814,7 +1841,7 @@ def plan_serving(
             A silent fallback here once turned "100 g of apple" into 100
             apples, so unknown units fail loudly with the valid list.
     """
-    serving_sizes = food.get("serving_sizes") or []
+    serving_sizes = _drop_mislabeled(food.get("serving_sizes") or [])
     if not serving_sizes:
         raise RuntimeError(f"Food {food.get('id')} has no serving sizes")
 

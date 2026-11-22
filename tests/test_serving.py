@@ -264,3 +264,34 @@ class TestPlanServingGramAmbiguity:
         assert serving["value"] == 1.0
         assert serving["nutrition_multiplier"] == 0.01
         assert servings == 10
+
+
+class TestMislabeledServing:
+    """Regression: MFP's Apple lists a "100 g" serving that really holds a
+    182 g medium apple's nutrition. Matching its label turned 100 g into
+    182 g. Its per-gram nutrition disagrees with every other weight unit."""
+
+    @pytest.fixture
+    def apple(self):
+        return {
+            "id": "133467915355493",
+            "version": "123572290723301",
+            "description": "Apple",
+            "serving_sizes": [
+                {"value": 1.0, "unit": 'medium (3" dia)', "nutrition_multiplier": 1.0, "gram_weight": 182.0},
+                {"value": 1.0, "unit": "oz", "nutrition_multiplier": 0.15576923, "gram_weight": 28.35},
+                {"value": 1.0, "unit": "gram(s)", "nutrition_multiplier": 0.0054945056, "gram_weight": 1.0},
+                {"value": 1.0, "unit": "lb(s)", "nutrition_multiplier": 2.4923077, "gram_weight": 453.6},
+                {"value": 1.0, "unit": "kg(s)", "nutrition_multiplier": 5.4946156, "gram_weight": 1000.02},
+                {"value": 100.0, "unit": "g", "nutrition_multiplier": 1.0, "gram_weight": 182.0},
+            ],
+        }
+
+    def test_100_g_logs_100_g(self, apple):
+        serving, servings = server.plan_serving(apple, 100, "g", "gram(s)")
+        assert serving["unit"] == "gram(s)"
+        assert servings == pytest.approx(100, rel=1e-3)
+
+    def test_100_g_without_pattern_unit(self, apple):
+        serving, servings = server.plan_serving(apple, 100, "g")
+        assert servings * serving["nutrition_multiplier"] == pytest.approx(0.5495, rel=1e-3)
