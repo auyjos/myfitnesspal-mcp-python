@@ -267,10 +267,12 @@ logged in, and keeps it alive:
 - The server saves MyFitnessPal's refreshed session cookie after every call,
   so the session lasts as long as the server keeps being used.
 - `GET <your MCP URL>/keepalive` logs in once, which refreshes and saves the
-  session. [.github/workflows/keepalive.yml](.github/workflows/keepalive.yml)
-  calls it every day, so the session is never idle. Set the repository secret
-  `MFP_MCP_URL` to your full MCP URL, secret path included. A failed run means
-  the session is dead, and GitHub emails you.
+  session, and answers 503 when the session is dead. On Railway, a cron
+  function (`mfp-keepalive`, daily at 09:17 UTC) calls it so the session never
+  sits idle. Its `KEEPALIVE_URL` variable is built from references to the
+  server's `RAILWAY_PUBLIC_DOMAIN` and `MFP_MCP_PATH`, so it follows if you
+  change the secret path. A failed run in that function's logs means the
+  session is dead.
 - To replace a dead session, log in at myfitnesspal.com, then run
   `python scripts/set-session-cookie.py --upload <your MCP URL>` and paste the
   cookies from DevTools. The server checks them with MyFitnessPal before
