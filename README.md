@@ -258,6 +258,68 @@ In Claude Desktop, you should see a hammer icon (🔨) indicating MCP tools are 
 
 > "Show my MyFitnessPal diary for today"
 
+## Using it from your phone
+
+Phone apps can't start a local MCP server, so the server has to run somewhere
+the internet can reach. The Claude or ChatGPT servers call it, not your
+phone. Your MyFitnessPal session stays on that server and never touches your
+phone.
+
+### 1. Host the server
+
+**Railway:** deploy this repository as a service, then:
+
+- Add a volume mounted at `/home/mcp/.mfp_mcp`, so the session survives
+  redeploys.
+- Set these variables:
+
+  | Variable | Value |
+  |---|---|
+  | `HOME` | `/home/mcp` |
+  | `MFP_MCP_TRANSPORT` | `streamable-http` |
+  | `MFP_MCP_HOST` | `0.0.0.0` |
+  | `MFP_MCP_PORT` | `8000` |
+  | `MFP_MCP_PATH` | `/mcp/<secret>` |
+
+- Generate a public domain for port 8000.
+
+**Your own machine:** `docker compose up -d` runs the server behind a
+Cloudflare tunnel. See [docker-compose.yml](docker-compose.yml) and
+[.env.example](.env.example). The machine has to stay on.
+
+Generate `<secret>` with
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`. Your MCP URL
+is then `https://<your-domain>/mcp/<secret>`. Leave `MFP_MCP_AUTH_TOKEN`
+unset: phone connectors can't send a bearer token, so the secret in the URL
+is what protects the server.
+
+> **The MCP URL is a password.** Anyone who has it can read and write your
+> food diary. Don't share it or commit it.
+
+### 2. Give the server your session
+
+Log in at myfitnesspal.com in a browser, then run
+`python scripts/set-session-cookie.py --upload <your MCP URL>` and paste the
+two cookies it asks for. See
+[Keeping a hosted server logged in](#keeping-a-hosted-server-logged-in).
+
+### 3. Add it as a connector
+
+You have to add the connector from a web browser. After that, it works in the
+phone apps.
+
+- **Claude** (paid plans): on claude.ai, go to **Settings → Connectors → Add
+  custom connector** and paste your MCP URL. It also appears in the Claude
+  iOS and Android apps.
+- **ChatGPT** (plans that allow custom MCP servers): on chatgpt.com, go to
+  **Plugins → + → Add custom MCP server**. Paste your MCP URL, set
+  authentication to **None**, then click **Create as a plugin**. You can't
+  change a connector's URL later: to point it somewhere else, delete it and
+  add it again.
+
+To test it, ask "what's in my food diary today?". If the first call fails,
+retry once: a sleeping server can take a few seconds to wake.
+
 ## Keeping a hosted server logged in
 
 MyFitnessPal's login form has a captcha, so the server cannot log itself in
