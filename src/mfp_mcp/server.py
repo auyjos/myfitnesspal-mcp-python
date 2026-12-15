@@ -118,7 +118,16 @@ class _BrowserSession(requests.Session):
 
     Headers are applied per-request because Client.__init__ overwrites
     `session.headers` right after building the session.
+
+    MyFitnessPal re-issues `_mfp_session` on every response. With
+    `persist_cookies` set, each new value is written back to cookies.json, so
+    the session survives restarts and stays alive for as long as it is used.
+    It is off by default and only switched on once the session is known to be
+    logged in: a logged-out visitor also gets an `_mfp_session`, and saving
+    that would overwrite good cookies with an anonymous one.
     """
+
+    persist_cookies = False
 
     def request(self, method, url, *args, **kwargs):
         host_headers = _API_HEADERS if "//api." in url else _WWW_HEADERS
@@ -127,7 +136,12 @@ class _BrowserSession(requests.Session):
             **host_headers,
             **(kwargs.get("headers") or {}),
         }
-        return super().request(method, url, *args, **kwargs)
+        response = super().request(method, url, *args, **kwargs)
+        if self.persist_cookies and response.ok:
+            set_cookie = response.headers.get("set-cookie", "")
+            if "_mfp_session=" in set_cookie or "next-auth.session-token" in set_cookie:
+                _persist_auth_cookies(self.cookies)
+        return response
 
 
 MFP_DIARY_URL = "https://www.myfitnesspal.com/food/diary"
@@ -249,11 +263,36 @@ def save_cookies(cookies: Dict[str, str]):
         "cookies": cookies,
         "saved_at": datetime.now().isoformat(),
     }
-    with open(COOKIES_FILE, "w") as f:
+    # Write-then-rename: cookies are now saved mid-request, and a crash or a
+    # concurrent reader must never see a half-written file.
+    tmp = COOKIES_FILE.with_suffix(".tmp")
+    with open(tmp, "w") as f:
         json.dump(cookie_data, f, indent=2)
     # Session cookies grant full account access - restrict to owner only
-    COOKIES_FILE.chmod(0o600)
+    tmp.chmod(0o600)
+    os.replace(tmp, COOKIES_FILE)
     logger.info(f"Saved session cookies to {COOKIES_FILE}")
+
+
+def _is_auth_cookie(name: str) -> bool:
+    # NextAuth splits a large token into `.0`, `.1`, ... chunks.
+    return name == "_mfp_session" or name.startswith("__Secure-next-auth.session-token")
+
+
+def _persist_auth_cookies(jar) -> None:
+    """Write the jar's current auth cookies into cookies.json, keeping the rest.
+
+    The jar can hold the same name twice (the copy loaded with domain
+    `.myfitnesspal.com`, and the one the server set); iteration order is
+    insertion order, so the last one seen is the server's newest.
+    """
+    current = {c.name: c.value for c in jar if _is_auth_cookie(c.name)}
+    if "_mfp_session" not in current:
+        return
+    stored = load_cookies() or {}
+    merged = {k: v for k, v in stored.items() if not _is_auth_cookie(k)} | current
+    if merged != stored:
+        save_cookies(merged)
 
 
 def load_cookies() -> Optional[Dict[str, str]]:
@@ -269,13 +308,8 @@ def load_cookies() -> Optional[Dict[str, str]]:
     try:
         with open(COOKIES_FILE, "r") as f:
             cookie_data = json.load(f)
-        
-        # Check if cookies are less than 30 days old
-        saved_at = datetime.fromisoformat(cookie_data.get("saved_at", "2000-01-01"))
-        if datetime.now() - saved_at > timedelta(days=30):
-            logger.info("Stored cookies are expired (>30 days old)")
-            return None
-        
+        # No age cutoff: the session rolls forward on use and is saved back,
+        # so whether it still works is MFP's call, checked on every login.
         return cookie_data.get("cookies")
     except Exception as e:
         logger.warning(f"Failed to load cookies: {e}")
@@ -784,6 +818,22 @@ def authenticate_with_credentials(username: str, password: str) -> Dict[str, str
         raise RuntimeError(f"Authentication failed: {e}")
 
 
+def _keep_session_alive(client):
+    """Start saving rotated cookies, and roll the NextAuth session forward.
+
+    Only called once `client` has proved it is logged in. `_mfp_session` rolls
+    on any request, but the NextAuth token (custom foods) is only re-issued by
+    `/api/auth/session`, so touch it here or it lapses after ~30 days however
+    often the server is used.
+    """
+    client.session.persist_cookies = True
+    try:
+        client.session.get(_WWW_ORIGIN + "/api/auth/session", timeout=15)
+    except Exception as e:
+        logger.debug(f"NextAuth session refresh failed: {e}")
+    return client
+
+
 def get_mfp_client():
     """
     Get an authenticated MyFitnessPal client.
@@ -827,7 +877,7 @@ def get_mfp_client():
                 # Test the connection
                 _ = client.get_date(date.today())
                 logger.info("Stored cookies are valid")
-                return client
+                return _keep_session_alive(client)
             except Exception as e:
                 logger.info(f"Stored cookies invalid: {e}, re-authenticating...")
 
@@ -842,7 +892,7 @@ def get_mfp_client():
             # Test the connection
             _ = client.get_date(date.today())
             logger.info("Successfully authenticated with credentials")
-            return client
+            return _keep_session_alive(client)
 
         except Exception as e:
             last_error = e
@@ -864,7 +914,7 @@ def get_mfp_client():
                 # Test the connection
                 _ = client.get_date(date.today())
                 logger.info("Successfully authenticated with stored cookies")
-                return client
+                return _keep_session_alive(client)
             except Exception as e:
                 last_error = stored_error = e
                 logger.warning(f"Stored cookie authentication failed: {e}")
@@ -892,7 +942,7 @@ def get_mfp_client():
                 f"Successfully authenticated via Chromium auto-discovery "
                 f"({browser_name})"
             )
-            return client
+            return _keep_session_alive(client)
         logger.info("No Chromium browser had a usable MFP session")
     except Exception as e:
         last_error = e
@@ -3954,6 +4004,36 @@ async def mfp_delete_fast(params: DeleteFastInput) -> str:
         return format_response(result, params.response_format, "Fast Deleted")
     except Exception as e:
         return f"Error deleting fast: {str(e)}"
+
+
+@mcp.custom_route(HTTP_PATH.rstrip("/") + "/cookies", methods=["POST"])
+async def upload_cookies(request):
+    """Replace the stored session with cookies pushed from a logged-in browser.
+
+    Lives under the MCP path, so it is guarded by the same secret: the bearer
+    gate, or the unguessable path. Body: {"cookies": {name: value, ...}}.
+    Cookies are verified against MFP before saving, so a bad upload can't
+    overwrite a working session.
+    """
+    import anyio
+
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "body must be JSON"}, status_code=400)
+    cookies = body.get("cookies") if isinstance(body, dict) else None
+    if not isinstance(cookies, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in cookies.items()
+    ):
+        return JSONResponse(
+            {"ok": False, "error": 'expected {"cookies": {"name": "value"}}'},
+            status_code=400,
+        )
+    _patch_myfitnesspal_session()
+    message = await anyio.to_thread.run_sync(_verify_cookies_and_format, cookies, "upload")
+    ok = message.startswith("Successfully")
+    logger.info("Cookie upload %s", "accepted" if ok else "rejected")
+    return JSONResponse({"ok": ok, "message": message}, status_code=200 if ok else 422)
 
 
 class _BearerGate:
