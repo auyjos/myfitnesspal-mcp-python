@@ -258,6 +258,24 @@ In Claude Desktop, you should see a hammer icon (🔨) indicating MCP tools are 
 
 > "Show my MyFitnessPal diary for today"
 
+## Keeping a hosted server logged in
+
+MyFitnessPal's login form has a captcha, so the server cannot log itself in
+with a password. Instead it reuses the session from a browser where you are
+logged in, and keeps it alive:
+
+- The server saves MyFitnessPal's refreshed session cookie after every call,
+  so the session lasts as long as the server keeps being used.
+- `GET <your MCP URL>/keepalive` logs in once, which refreshes and saves the
+  session. [.github/workflows/keepalive.yml](.github/workflows/keepalive.yml)
+  calls it every day, so the session is never idle. Set the repository secret
+  `MFP_MCP_URL` to your full MCP URL, secret path included. A failed run means
+  the session is dead, and GitHub emails you.
+- To replace a dead session, log in at myfitnesspal.com, then run
+  `python scripts/set-session-cookie.py --upload <your MCP URL>` and paste the
+  cookies from DevTools. The server checks them with MyFitnessPal before
+  saving them.
+
 ## Authentication Methods
 
 The MCP server supports four authentication methods, tried in this order:

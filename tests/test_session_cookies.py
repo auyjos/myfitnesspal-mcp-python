@@ -73,3 +73,17 @@ def test_upload_saves_only_verified_cookies(monkeypatch):
     assert (bad.status_code, bad.json()["ok"]) == (422, False)
     assert malformed.status_code == 400
     assert seen == [{"_mfp_session": "ok"}, {"_mfp_session": "dead"}]
+
+
+def test_keepalive_reports_a_dead_session(monkeypatch):
+    client = TestClient(server.mcp.streamable_http_app())
+    url = server.HTTP_PATH.rstrip("/") + "/keepalive"
+
+    monkeypatch.setattr(server, "get_mfp_client", lambda: object())
+    assert client.get(url).status_code == 200
+
+    def dead():
+        raise RuntimeError("All authentication methods failed")
+
+    monkeypatch.setattr(server, "get_mfp_client", dead)
+    assert client.get(url).status_code == 503

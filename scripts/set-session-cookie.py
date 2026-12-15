@@ -19,8 +19,11 @@ Input is visible so you can see what you pasted. It is echoed to your
 terminal, so clear the scrollback afterwards if that matters to you.
 
 Run:  venv\\Scripts\\python.exe scripts\\set-session-cookie.py
+Hosted server too:  ... set-session-cookie.py --upload <your MCP URL>
+      (the URL with the secret path, as given to Claude or ChatGPT)
 """
 
+import argparse
 import json
 from datetime import datetime
 from http.cookies import SimpleCookie
@@ -79,7 +82,26 @@ def ask(name: str, required: bool) -> str:
     return raw
 
 
+def upload(url: str, cookies: dict[str, str]) -> bool:
+    """Send the cookies to a hosted server's /cookies endpoint, which
+    verifies them against MyFitnessPal again before saving."""
+    import requests
+
+    print("\nUploading to the hosted server...")
+    try:
+        r = requests.post(url.rstrip("/") + "/cookies", json={"cookies": cookies}, timeout=180)
+        body = r.json()
+    except Exception as e:
+        print(f"FAILED: {e}")
+        return False
+    print(("  " if body.get("ok") else "FAILED: ") + str(body.get("message") or body.get("error")))
+    return bool(body.get("ok"))
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Save MyFitnessPal session cookies.")
+    parser.add_argument("--upload", metavar="MCP_URL", help="also send them to this hosted MCP server")
+    args = parser.parse_args()
     print(__doc__)
 
     session = ask("_mfp_session", required=True)
@@ -138,6 +160,8 @@ def main() -> int:
     )
     COOKIES_FILE.chmod(0o600)
     print(f"Authenticated. Wrote {COOKIES_FILE}")
+    if args.upload:
+        return 0 if upload(args.upload, cookies) else 1
     print("Restart the MCP server to pick it up.")
     return 0
 

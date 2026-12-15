@@ -4036,6 +4036,24 @@ async def upload_cookies(request):
     return JSONResponse({"ok": ok, "message": message}, status_code=200 if ok else 422)
 
 
+@mcp.custom_route(HTTP_PATH.rstrip("/") + "/keepalive", methods=["GET"])
+async def keepalive(request):
+    """Log in once, which rolls the stored session forward and saves it.
+
+    Hit on a schedule (see .github/workflows/keepalive.yml) so the session
+    never sits idle long enough for MyFitnessPal to expire it. A 503 means
+    the session is dead and needs a fresh upload.
+    """
+    import anyio
+
+    try:
+        await anyio.to_thread.run_sync(get_mfp_client)
+    except Exception as e:
+        logger.warning(f"Keepalive failed: {e}")
+        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=503)
+    return JSONResponse({"ok": True})
+
+
 class _BearerGate:
     """Reject HTTP requests without the expected bearer token.
 
