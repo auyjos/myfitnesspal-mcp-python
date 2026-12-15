@@ -87,3 +87,44 @@ def test_keepalive_reports_a_dead_session(monkeypatch):
 
     monkeypatch.setattr(server, "get_mfp_client", dead)
     assert client.get(url).status_code == 503
+
+
+def test_parallel_requests_saving_cookies_do_not_collide(tmp_path, monkeypatch):
+    # established_unit fetches diary days on a thread pool; every response
+    # rotates _mfp_session, so saves run concurrently. They used to share one
+    # temp file and fail the user's request.
+    from concurrent.futures import ThreadPoolExecutor
+
+    _use_tmp_cookie_file(tmp_path, monkeypatch)
+    jars = [_jar(_mfp_session=f"v{i}") for i in range(40)]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(server._persist_auth_cookies, jars))
+
+    assert server.load_cookies()["_mfp_session"].startswith("v")
+
+
+class _RotatingAdapter(requests.adapters.BaseAdapter):
+    def send(self, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Set-Cookie"] = "_mfp_session=rotated; path=/"
+        response.request = request
+        response.url = request.url
+        return response
+
+    def close(self):
+        pass
+
+
+def test_a_failed_cookie_save_never_fails_the_request(monkeypatch):
+    def broken_save(cookies):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(server, "save_cookies", broken_save)
+    monkeypatch.setattr(server, "load_cookies", lambda: {})
+    session = server._BrowserSession()
+    session.mount("https://", _RotatingAdapter())
+    session.cookies.set("_mfp_session", "live", domain=".myfitnesspal.com")
+    session.persist_cookies = True
+
+    assert session.get("https://www.myfitnesspal.com/food/diary").status_code == 200

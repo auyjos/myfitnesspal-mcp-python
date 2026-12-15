@@ -24,6 +24,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import tempfile
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -140,7 +141,12 @@ class _BrowserSession(requests.Session):
         if self.persist_cookies and response.ok:
             set_cookie = response.headers.get("set-cookie", "")
             if "_mfp_session=" in set_cookie or "next-auth.session-token" in set_cookie:
-                _persist_auth_cookies(self.cookies)
+                # Best effort: the request itself succeeded, and failing to
+                # save a cookie must never turn that into an error.
+                try:
+                    _persist_auth_cookies(self.cookies)
+                except Exception as e:
+                    logger.warning(f"Could not save rotated cookies: {e}")
         return response
 
 
@@ -251,6 +257,11 @@ def ensure_config_dir():
     CONFIG_DIR.chmod(0o700)
 
 
+# Reentrant: _persist_auth_cookies holds it across read-merge-write and then
+# calls save_cookies, which takes it again.
+_COOKIE_SAVE_LOCK = threading.RLock()
+
+
 def save_cookies(cookies: Dict[str, str]):
     """
     Save session cookies to file for persistence.
@@ -266,11 +277,12 @@ def save_cookies(cookies: Dict[str, str]):
     # Write-then-rename: cookies are now saved mid-request, and a crash or a
     # concurrent reader must never see a half-written file.
     tmp = COOKIES_FILE.with_suffix(".tmp")
-    with open(tmp, "w") as f:
-        json.dump(cookie_data, f, indent=2)
-    # Session cookies grant full account access - restrict to owner only
-    tmp.chmod(0o600)
-    os.replace(tmp, COOKIES_FILE)
+    with _COOKIE_SAVE_LOCK:
+        with open(tmp, "w") as f:
+            json.dump(cookie_data, f, indent=2)
+        # Session cookies grant full account access - restrict to owner only
+        tmp.chmod(0o600)
+        os.replace(tmp, COOKIES_FILE)
     logger.info(f"Saved session cookies to {COOKIES_FILE}")
 
 
@@ -289,10 +301,15 @@ def _persist_auth_cookies(jar) -> None:
     current = {c.name: c.value for c in jar if _is_auth_cookie(c.name)}
     if "_mfp_session" not in current:
         return
-    stored = load_cookies() or {}
-    merged = {k: v for k, v in stored.items() if not _is_auth_cookie(k)} | current
-    if merged != stored:
-        save_cookies(merged)
+    # Requests run in parallel (established_unit fetches diary days on a
+    # thread pool), and every response rotates the cookie. Unserialized, the
+    # saves race on the one temp file.
+    # ponytail: process-wide lock; one server process per cookies.json.
+    with _COOKIE_SAVE_LOCK:
+        stored = load_cookies() or {}
+        merged = {k: v for k, v in stored.items() if not _is_auth_cookie(k)} | current
+        if merged != stored:
+            save_cookies(merged)
 
 
 def load_cookies() -> Optional[Dict[str, str]]:
